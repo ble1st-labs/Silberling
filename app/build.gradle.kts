@@ -122,6 +122,9 @@ android {
 
     buildTypes {
         release {
+            // AGP-9-DSL; isMinifyEnabled zusätzlich, damit die Sonar-Regel
+            // (S4216) die Aktivierung erkennt. Beide beschreiben denselben R8-Lauf.
+            isMinifyEnabled = true
             optimization {
                 enable = true
             }
