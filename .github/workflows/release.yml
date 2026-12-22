@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+# Release-Laeufe serialisieren (Codacy-Review): Zwei gleichzeitige Laeufe wuerden denselben
+# letzten Release lesen und dieselbe Version bzw. denselben Tag erzeugen.
+concurrency:
+  group: release
+  # Ohne queue haelt GitHub pro Gruppe nur EINEN wartenden Run bereit - jeder
+  # neuere verwirft ihn, schnelle Tag-Pushs blieben so ohne Release. queue: max
+  # laesst bis zu 100 Laeufe warten (Codacy-Review); dafuer muss
+  # cancel-in-progress false bleiben.
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Signierter Release-Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Naechste Version automatisch ableiten: Beim Tag-Push zaehlt der Tag, sonst
+      # erhoeht der Lauf die letzte Stelle des letzten Release-Tags (0.1 -> 0.2)
+      # und den versionCode aus den Release-Notizen. Ohne bisheriges Release gilt
+      # die Basisversion - jeder Lauf macht damit ein NEUES Release statt immer
+      # wieder in dasselbe zu schreiben.
+      - name: Naechste Version bestimmen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          BASIS_VERSION: "0.1"
+        run: |
+          set -euo pipefail
+          # Abruffehler sind Abbruch, keine leere Historie (Codacy-Review): sonst koennte
+          # ein bereits benutzter Tag erneut gewaehlt oder der versionCode zurueckgesetzt
+          # werden. Nur eine erfolgreich bestaetigt leere Liste ist der Erstrelease-Fall.
+          LETZTER="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [ -n "${TAG:-}" ]; then
+            VERSION="${TAG#v}"
+          elif [ -n "${LETZTER:-}" ]; then
+            BASIS="${LETZTER#v}"
+            IFS='.' read -r -a TEILE <<< "$BASIS"
+            TEILE[${#TEILE[@]}-1]=$(( ${TEILE[${#TEILE[@]}-1]} + 1 ))
+            VERSION="$(IFS=.; echo "${TEILE[*]}")"
+          else
+            VERSION="$BASIS_VERSION"
+          fi
+          CODE=1
+          if [ -n "${LETZTER:-}" ]; then
+            NOTIZ="$(gh release view "$LETZTER" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+            # Expliziter Marker statt Textschnipserei (Codacy-Review): Ohne
+            # 'versionCode <Zahl>' koennte eine beliebige Zahl aus den Notizen
+            # (etwa eine Jahreszahl) als Code durchgehen. Es zaehlt das LETZTE
+            # Vorkommen des Markers: Ist dessen Wert keine gueltige ganze Zahl,
+            # bricht der Lauf ab - ein ungueltiger letzter Marker darf nicht
+            # still durch einen aelteren ersetzt werden.
+            if ! grep -q 'versionCode ' <<<"$NOTIZ"; then
+              echo "::error::Kein versionCode-Marker in den Notizen von $LETZTER - Abbruch statt Rueckfall auf 1 (Codacy-Review)." >&2
+              exit 1
+            fi
+            REST="${NOTIZ##*versionCode }"
+            WORT="${REST%%[[:space:]]*}"
+            MUSTER='^[0-9]+[),.;:]*$'
+            if ! [[ "$WORT" =~ $MUSTER ]]; then
+              echo "::error::Der versionCode-Marker in den Notizen von $LETZTER ('$WORT') ist keine gueltige ganze Zahl - Abbruch (Codacy-Review)." >&2
+              exit 1
+            fi
+            CODE=$(( 10#${WORT%%[!0-9]*} + 1 ))
+          fi
+          # Fuer Dateinamen bereinigen: Ein Tag darf '/' oder '#' enthalten - '/'
+          # wuerde im APK-Namen einen Pfad erzeugen, '#' beim Upload als Label-
+          # Trenner wirken (Codacy-Review). Tag und Notizen nutzen die Original-Version.
+          DATEI_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9.-' '-')"
+          echo "RELEASE_VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "DATEI_VERSION=$DATEI_VERSION" >> "$GITHUB_ENV"
+          echo "Release-Version: $VERSION (versionCode $CODE)"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Android-Rust-Targets installieren
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: cargo-ndk installieren
+        run: cargo install --locked cargo-ndk
+
+      - name: NDK installieren
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+
+      - name: Keystore aus Secrets bereitstellen
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+
+        run: |
+          mkdir -p "$HOME/.release-keys" && chmod 700 "$HOME/.release-keys"
+          base64 -d <<< "$KEYSTORE_BASE64" > "$HOME/.release-keys/release.jks"
+          chmod 600 "$HOME/.release-keys/release.jks"
+          printf 'SILBERLING_KEYSTORE_PATH=%s\nSILBERLING_KEYSTORE_PASSWORD=%s\nSILBERLING_KEY_ALIAS=%s\nSILBERLING_KEY_PASSWORD=%s\n' \
+            "$HOME/.release-keys/release.jks" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" \
+            > app/keystore.properties
+
+          chmod 600 app/keystore.properties
+
+      - name: Lint-Vital-Pruefung
+        run: ./gradlew --no-daemon :app:lintVitalRelease
+
+      - name: Release bauen
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Signatur pruefen
+        run: |
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          for APK in app/build/outputs/apk/release/*.apk; do
+            "$APKSIGNER" verify --print-certs "$APK" | head -2
+          done
+
+      - name: Mapping und Checksummen bereitstellen
+        env:
+          APP_NAME: silberling
+        run: |
+          set -euo pipefail
+          cd app/build/outputs/apk/release
+          DATEI_VERSION="${DATEI_VERSION:?Version-Schritt hat DATEI_VERSION nicht gesetzt}"
+          # Sprechender Name statt app-release.apk: so heisst das Asset im Release wie die App.
+          # Bereinigte Version: '/' oder '#' aus einem Tag waeren im Dateinamen Pfad bzw.
+          # Upload-Label (Codacy-Review).
+          APK=$(ls *.apk | head -1)
+          mv "$APK" "$APP_NAME-$DATEI_VERSION.apk"
+          sha256sum -- *.apk > SHA256SUMS
+          cat SHA256SUMS
+          MAP="../../../mapping/release/mapping.txt"
+          if [ -f "$MAP" ]; then cp "$MAP" .; else echo "kein Mapping (Minimierung deaktiviert)"; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-release
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/release/SHA256SUMS
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mapping-release
+          path: app/build/outputs/apk/release/mapping.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+      # Ohne diesen Schritt bliebe vom Release nur ein Artefakt, das nach 90 Tagen verschwindet -
+      # der App Store laedt aber aus den Releases der Repos (Org-Standard wie in den Schwester-Apps).
+      - name: GitHub-Release veroeffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_VERSION_NAME:?Version-Schritt hat RELEASE_VERSION_NAME nicht gesetzt}"
+          CODE="${RELEASE_VERSION_CODE:?Version-Schritt hat RELEASE_VERSION_CODE nicht gesetzt}"
+          [ -n "${TAG:-}" ] || TAG="v$VERSION"
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          SUMS=app/build/outputs/apk/release/SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Erst hochladen, dann aufraeumen: so hat das Release zu keinem Zeitpunkt kein APK.
+            # --clobber wuerde das alte gleichnamige APK loeschen, bevor das neue steht
+            # (Codacy-Review) - deshalb startet der APK-Upload unter einem einmaligen Namen
+            # und wechselt erst nach Erfolg auf den finalen.
+            TMP="$(dirname "$APK")/neu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(basename "$APK")"
+            cp "$APK" "$TMP"
+            gh release upload "$TAG" "$TMP"
+            # Fremd benannte APKs (etwa app-release.apk) aus einem wiederverwendeten Tag
+            # entfernen, sonst liegen zwei APKs im Release und der Store wird unsicher.
+            KEEP="$(basename "$TMP")"
+            if ! VORHANDEN=$(gh release view "$TAG" --json assets -q '.assets[].name'); then
+              echo "::error::Assets von $TAG nicht lesbar - Aufraeumen nicht moeglich." >&2
+              exit 1
+            fi
+            while IFS= read -r ALT; do
+              case "${ALT,,}" in
+                *.apk) [ "$ALT" = "$KEEP" ] || gh release delete-asset "$TAG" "$ALT" --yes ;;
+              esac
+            done <<< "$VORHANDEN"
+            # Neuer Stand steht: auf den finalen APK-Namen wechseln, temporäres Asset entfernen.
+            # --clobber nur fuer die Checksummendatei - sie ist jederzeit neu erzeugbar,
+            # das APK ist es nicht.
+            gh release upload "$TAG" "$APK" "$SUMS" --clobber
+            gh release delete-asset "$TAG" "$KEEP" --yes
+            rm -f "$TMP"
+          else
+            gh release create "$TAG" "$APK" "$SUMS" \
+              --target "$GITHUB_SHA" \
+              --title "Silberling $VERSION" \
+              --notes "Signierter Release-Build aus der CI: Version $VERSION (versionCode $CODE), Commit $GITHUB_SHA."
+          fi
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"

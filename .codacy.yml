@@ -1,0 +1,13 @@
+---
+# Semgrep-Ausschluesse nur noch fuer Pfade ohne Pruefwert: die generierte
+# libdvdread-FFI (rust/silberling-core/src/dvdread/ffi.rs, nie von Hand editieren)
+# sowie Host-Tests/Beispiele/Tools. Die unsafe-Grenzschicht im App-Code ist durch
+# `#![deny(unsafe_code)]` erzwungen; ihre einzelnen unsafe-Zeilen sind inline mit
+# `// nosemgrep` annotiert, sodass alle anderen Semgrep-Regeln dort aktiv bleiben.
+engines:
+  semgrep:
+    exclude_paths:
+      - "rust/silberling-core/src/dvdread/ffi.rs"
+      - "rust/silberling-core/examples/**"
+      - "rust/silberling-core/tests/**"
+      - "rust/silberling-core/tools/**"

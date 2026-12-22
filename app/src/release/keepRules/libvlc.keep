@@ -1,0 +1,15 @@
+# libVLC ruft seine Java-Klassen aus nativem Code auf (FindClass in JNI_OnLoad
+# von libvlcjni.so). Fuer R8 sind diese Klassen ungenutzt und werden entfernt
+# oder umbenannt - JNI_OnLoad schlaegt dann fehl und VLCs eigener Lader ruft
+# System.exit(1): Die App verschwindet ohne Fehlermeldung und ohne Crash-Dialog
+# (Geraetetest 2026-12-22, v0.2 auf Core-M6/Android 15: FindClass
+# org/videolan/libvlc/interfaces/IMedia$Slave fehlte im DEX, Wiedergabe startete
+# nie, Prozessende EXIT_SELF(1)).
+-keep class org.videolan.libvlc.** { *; }
+-dontwarn org.videolan.libvlc.**
+
+# Eigene JNI-Rueckruf-Klasse des Rust-Cores: nativeBurnFolder ruft per FindClass
+# in rust/silberling-core/src/jni_burn.rs nach Java zurueck
+# (de/ble1st/silberling/burn/FolderSource). R8 haette sie entfernt -
+# ClassNotFoundException beim Brennen, App-Crash (Geraetetest 2026-12-22, v0.4).
+-keep class de.ble1st.silberling.burn.FolderSource { *; }
