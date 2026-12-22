@@ -572,6 +572,54 @@ mod tests {
         s.close();
     }
 
+    struct PassthroughDecoder;
+    impl crate::decoder::SectorDecoder for PassthroughDecoder {
+        fn probe(&self, _source: &mut dyn SectorSource) -> bool { true }
+        fn decode(&self, _lba: u32, _sectors: &mut [u8]) {}
+    }
+
+    struct BitClearingDecoder;
+    impl crate::decoder::SectorDecoder for BitClearingDecoder {
+        fn probe(&self, _source: &mut dyn SectorSource) -> bool { true }
+        fn decode(&self, _lba: u32, sectors: &mut [u8]) {
+            for sector in sectors.chunks_mut(SECTOR) {
+                sector[0x14] &= !0x30;
+            }
+        }
+    }
+
+    #[test]
+    fn registered_decoder_leaving_bits_ends_the_stream() {
+        let mut data = vec![0xAAu8; 64 * SECTOR];
+        let sec = &mut data[40 * SECTOR..41 * SECTOR];
+        sec[0..4].copy_from_slice(&[0, 0, 1, 0xBA]);
+        sec[0x14] = 0x30;
+        let src: SharedSource = Arc::new(Mutex::new(MemSource::new(data)));
+        let mut s = DiscStream::open("test", src, Some(Arc::new(PassthroughDecoder)), 64);
+        let mut buf = vec![0u8; SECTOR];
+        s.read_at(0, &mut buf).unwrap();
+        let err = s.read_at(40 * SECTOR as u64, &mut buf).unwrap_err();
+        assert!(matches!(err, ReadError::Scrambled { lba: 40 }), "{err:?}");
+        assert_eq!(s.stats().encrypted_sectors, 1);
+        s.close();
+    }
+
+    #[test]
+    fn registered_decoder_clearing_bits_plays_through() {
+        let mut data = vec![0xAAu8; 64 * SECTOR];
+        let sec = &mut data[40 * SECTOR..41 * SECTOR];
+        sec[0..4].copy_from_slice(&[0, 0, 1, 0xBA]);
+        sec[0x14] = 0x30;
+        let src: SharedSource = Arc::new(Mutex::new(MemSource::new(data)));
+        let mut s = DiscStream::open("test", src, Some(Arc::new(BitClearingDecoder)), 64);
+        let mut buf = vec![0u8; SECTOR * 2];
+        s.read_at(40 * SECTOR as u64, &mut buf).unwrap();
+        assert!(buf[..SECTOR].starts_with(&[0, 0, 1, 0xBA]));
+        assert_eq!(buf[0x14], 0, "die Bits muss der Decoder geloescht haben");
+        assert_eq!(s.stats().encrypted_sectors, 0);
+        s.close();
+    }
+
     #[test]
     fn trim_shrinks_the_cache_but_keeps_the_read_ahead() {
         let mut s = stream(4000);
